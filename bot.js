@@ -1,27 +1,16 @@
 require("dotenv").config();
 const { Client, GatewayIntentBits, Partials } = require("discord.js");
-const Anthropic = require("@anthropic-ai/sdk");
-const fs = require("fs");
-const path = require("path");
-const { exec } = require("child_process");
+const { spawn } = require("child_process");
 
-// ── Config ──────────────────────────────────────────────────────────
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
-const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 const PROJECT_PATH = process.env.PROJECT_PATH;
 const ALLOWED_USER_ID = process.env.ALLOWED_USER_ID || null;
 
-if (!DISCORD_TOKEN || !ANTHROPIC_API_KEY || !PROJECT_PATH) {
-  console.error("Missing required env vars. Copy .env.example to .env and fill it in.");
+if (!DISCORD_TOKEN || !PROJECT_PATH) {
+  console.error("Missing DISCORD_TOKEN or PROJECT_PATH in .env");
   process.exit(1);
 }
 
-if (!fs.existsSync(PROJECT_PATH)) {
-  console.error(`PROJECT_PATH does not exist: ${PROJECT_PATH}`);
-  process.exit(1);
-}
-
-// ── Clients ─────────────────────────────────────────────────────────
 const discord = new Client({
   intents: [
     GatewayIntentBits.Guilds,
@@ -32,121 +21,59 @@ const discord = new Client({
   partials: [Partials.Channel],
 });
 
-const anthropic = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
+const activeTasks = new Map();
 
-// ── State (per-channel) ─────────────────────────────────────────────
-const sessions = new Map();
+function runClaude(prompt, channelId) {
+  const controller = new AbortController();
+  activeTasks.set(channelId, controller);
 
-function getSession(channelId) {
-  if (!sessions.has(channelId)) {
-    sessions.set(channelId, { plan: null, history: [] });
-  }
-  return sessions.get(channelId);
-}
+  return new Promise((resolve, reject) => {
+    const child = spawn("claude", [
+      "-p", prompt,
+      "--output-format", "text",
+      "--max-turns", "25",
+      "--dangerously-skip-permissions",
+    ], {
+      cwd: PROJECT_PATH,
+      shell: true,
+    });
 
-// ── Claude helpers ──────────────────────────────────────────────────
-const SYSTEM_PROMPT = `You are a senior software engineer acting as a remote coding assistant. You work inside a real project directory on the user's PC.
+    let output = "";
 
-Project path: ${PROJECT_PATH}
+    child.stdout.on("data", (d) => { output += d.toString(); });
+    child.stderr.on("data", (d) => { output += d.toString(); });
 
-You operate in two modes:
+    const timeout = setTimeout(() => {
+      child.kill();
+      reject(new Error("Timed out after 10 minutes"));
+    }, 600000);
 
-MODE 1 — PLAN (triggered by !build)
-Return ONLY a plain-English plan. Number each step. For each step say:
-- What file will be created or modified (relative path)
-- What it will contain / what changes
-- Why
+    controller.signal.addEventListener("abort", () => {
+      child.kill();
+      clearTimeout(timeout);
+      reject(new Error("Cancelled"));
+    });
 
-Do NOT include any code. Keep it readable on a phone screen.
-End with: "Reply !go to execute, or !edit <changes> to adjust."
+    child.on("close", () => {
+      clearTimeout(timeout);
+      activeTasks.delete(channelId);
+      resolve(output || "(no output)");
+    });
 
-MODE 2 — EXECUTE (triggered by !go)
-Return the actual code to write. Format your response as a series of FILE BLOCKS:
-
-===FILE: relative/path/to/file.js===
-<full file contents>
-===END FILE===
-
-===FILE: another/file.js===
-<full file contents>
-===END FILE===
-
-Rules:
-- Every file block must have the EXACT markers above (===FILE: and ===END FILE===)
-- Use relative paths from the project root
-- Include complete file contents, not diffs or partial snippets
-- If you need to run a shell command (like npm install), add a block:
-
-===RUN: npm install some-package===
-
-For !ask questions, just answer normally — no file blocks, no plan format.`;
-
-async function callClaude(session, userMessage) {
-  session.history.push({ role: "user", content: userMessage });
-
-  // Keep history manageable (last 20 messages)
-  if (session.history.length > 20) {
-    session.history = session.history.slice(-20);
-  }
-
-  const response = await anthropic.messages.create({
-    model: "claude-opus-4-20250514",
-    max_tokens: 16000,
-    system: SYSTEM_PROMPT,
-    messages: session.history,
-  });
-
-  const text = response.content[0].text;
-  session.history.push({ role: "assistant", content: text });
-  return text;
-}
-
-// ── File writing ────────────────────────────────────────────────────
-function parseAndWriteFiles(response) {
-  const fileRegex = /===FILE:\s*(.+?)===\n([\s\S]*?)===END FILE===/g;
-  const runRegex = /===RUN:\s*(.+?)===/g;
-  const filesWritten = [];
-  const commands = [];
-
-  let match;
-  while ((match = fileRegex.exec(response)) !== null) {
-    const relPath = match[1].trim();
-    const contents = match[2];
-    const fullPath = path.join(PROJECT_PATH, relPath);
-
-    const dir = path.dirname(fullPath);
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(fullPath, contents, "utf-8");
-    filesWritten.push(relPath);
-  }
-
-  while ((match = runRegex.exec(response)) !== null) {
-    commands.push(match[1].trim());
-  }
-
-  return { filesWritten, commands };
-}
-
-function runShellCommand(cmd) {
-  return new Promise((resolve) => {
-    exec(cmd, { cwd: PROJECT_PATH, timeout: 60000 }, (err, stdout, stderr) => {
-      if (err) {
-        resolve(`Error: ${err.message}\n${stderr}`);
-      } else {
-        resolve(stdout || stderr || "(no output)");
-      }
+    child.on("error", (err) => {
+      clearTimeout(timeout);
+      activeTasks.delete(channelId);
+      reject(err);
     });
   });
 }
 
-// ── Discord message splitting ───────────────────────────────────────
 async function sendLong(channel, text) {
   const MAX = 1950;
   if (text.length <= MAX) {
     await channel.send(text);
     return;
   }
-
   const lines = text.split("\n");
   let chunk = "";
   for (const line of lines) {
@@ -156,12 +83,9 @@ async function sendLong(channel, text) {
     }
     chunk += line + "\n";
   }
-  if (chunk.trim()) {
-    await channel.send(chunk);
-  }
+  if (chunk.trim()) await channel.send(chunk);
 }
 
-// ── Command router ──────────────────────────────────────────────────
 discord.on("messageCreate", async (msg) => {
   if (msg.author.bot) return;
   if (ALLOWED_USER_ID && msg.author.id !== ALLOWED_USER_ID) return;
@@ -169,128 +93,69 @@ discord.on("messageCreate", async (msg) => {
   const content = msg.content.trim();
   if (!content.startsWith("!")) return;
 
-  const session = getSession(msg.channel.id);
-
   try {
-    // ── !build <description> ──────────────────────────────────────
     if (content.startsWith("!build ")) {
-      const description = content.slice(7);
-      await msg.react("🧠");
-
-      const prompt = `Create a PLAN (no code) for: ${description}`;
-      const plan = await callClaude(session, prompt);
-      session.plan = plan;
-
-      await sendLong(msg.channel, `📋 **Plan:**\n\n${plan}`);
-    }
-
-    // ── !go ───────────────────────────────────────────────────────
-    else if (content === "!go") {
-      if (!session.plan) {
-        await msg.reply("No plan to execute. Use `!build <description>` first.");
-        return;
-      }
       await msg.react("⚡");
-
-      const prompt = "Execute the plan now. Output all files using the ===FILE: format.";
-      const response = await callClaude(session, prompt);
-      const { filesWritten, commands } = parseAndWriteFiles(response);
-
-      let summary = "";
-      if (filesWritten.length > 0) {
-        summary += `✅ **Files written:**\n${filesWritten.map((f) => `• \`${f}\``).join("\n")}\n\n`;
-      } else {
-        summary += "⚠️ No files were parsed from the response.\n\n";
-      }
-
-      // Run any shell commands
-      for (const cmd of commands) {
-        summary += `🔧 Running: \`${cmd}\`\n`;
-        const output = await runShellCommand(cmd);
-        summary += `\`\`\`\n${output.slice(0, 500)}\n\`\`\`\n`;
-      }
-
-      summary += "Cursor should auto-reload. Check your editor!";
-      session.plan = null;
-      await sendLong(msg.channel, summary);
+      const result = await runClaude(
+        `Build this in the project: ${content.slice(7)}\n\nRead the existing code first to understand the structure, then implement.`,
+        msg.channel.id,
+      );
+      await sendLong(msg.channel, `**Done building:**\n\n${result}`);
     }
 
-    // ── !edit <changes> ───────────────────────────────────────────
-    else if (content.startsWith("!edit ")) {
-      if (!session.plan) {
-        await msg.reply("No plan to edit. Use `!build <description>` first.");
-        return;
-      }
-      const changes = content.slice(6);
-      await msg.react("✏️");
-
-      const prompt = `Revise the plan with these changes: ${changes}\n\nReturn the updated PLAN (no code).`;
-      const plan = await callClaude(session, prompt);
-      session.plan = plan;
-
-      await sendLong(msg.channel, `📋 **Revised Plan:**\n\n${plan}`);
-    }
-
-    // ── !ask <question> ───────────────────────────────────────────
-    else if (content.startsWith("!ask ")) {
-      const question = content.slice(5);
-      await msg.react("💬");
-
-      const answer = await callClaude(session, question);
-      await sendLong(msg.channel, answer);
-    }
-
-    // ── !run <command> ────────────────────────────────────────────
-    else if (content.startsWith("!run ")) {
-      const cmd = content.slice(5);
+    else if (content.startsWith("!fix ")) {
       await msg.react("🔧");
-
-      const output = await runShellCommand(cmd);
-      await sendLong(msg.channel, `\`\`\`\n${output.slice(0, 1900)}\n\`\`\``);
-    }
-
-    // ── !status ───────────────────────────────────────────────────
-    else if (content === "!status") {
-      const hasPlan = session.plan ? "Yes" : "No";
-      const historyLen = session.history.length;
-      await msg.reply(
-        `🤖 **Bot Status**\nProject: \`${PROJECT_PATH}\`\nActive plan: ${hasPlan}\nConversation messages: ${historyLen}`
+      const result = await runClaude(
+        `Fix this issue: ${content.slice(5)}\n\nRead the relevant code, find the bug, and fix it.`,
+        msg.channel.id,
       );
+      await sendLong(msg.channel, `**Fix applied:**\n\n${result}`);
     }
 
-    // ── !clear ────────────────────────────────────────────────────
-    else if (content === "!clear") {
-      session.plan = null;
-      session.history = [];
-      await msg.reply("🗑️ Session cleared.");
+    else if (content.startsWith("!ask ")) {
+      await msg.react("💬");
+      const result = await runClaude(content.slice(5), msg.channel.id);
+      await sendLong(msg.channel, result);
     }
 
-    // ── !help ─────────────────────────────────────────────────────
+    else if (content.startsWith("!do ")) {
+      await msg.react("⚡");
+      const result = await runClaude(content.slice(4), msg.channel.id);
+      await sendLong(msg.channel, `**Done:**\n\n${result}`);
+    }
+
+    else if (content === "!cancel") {
+      const controller = activeTasks.get(msg.channel.id);
+      if (controller) {
+        controller.abort();
+        await msg.reply("Cancelled.");
+      } else {
+        await msg.reply("Nothing running.");
+      }
+    }
+
     else if (content === "!help") {
-      await msg.reply(
-        `**Commands:**
-\`!build <description>\` — Get a plan (no code yet)
-\`!go\` — Execute the current plan (writes files)
-\`!edit <changes>\` — Revise the plan before executing
-\`!ask <question>\` — Ask Claude anything (no files written)
-\`!run <command>\` — Run a shell command on your PC
-\`!status\` — Check bot status
-\`!clear\` — Reset conversation & plan
-\`!help\` — Show this message`
-      );
+      await msg.reply(`**Commands:**
+\`!build <desc>\` — Build a feature (reads your code, edits files)
+\`!fix <desc>\` — Fix a bug
+\`!ask <question>\` — Ask about your codebase
+\`!do <anything>\` — Free-form instruction
+\`!cancel\` — Stop the current task
+\`!help\` — This message
+
+Claude Code runs in: \`${PROJECT_PATH}\`
+Uses your Max subscription — no API costs.`);
     }
   } catch (err) {
     console.error("Error:", err);
-    await msg.reply(`❌ Error: ${err.message?.slice(0, 500) || "Unknown error"}`);
+    await msg.reply(`Error: ${err.message?.slice(0, 500) || "Unknown"}`);
   }
 });
 
-// ── Start ───────────────────────────────────────────────────────────
 discord.once("ready", () => {
   console.log(`Bot online as ${discord.user.tag}`);
-  console.log(`Watching project: ${PROJECT_PATH}`);
-  console.log(`Allowed user: ${ALLOWED_USER_ID || "anyone"}`);
-  console.log("Commands: !build, !go, !edit, !ask, !run, !status, !clear, !help");
+  console.log(`Project: ${PROJECT_PATH}`);
+  console.log(`User filter: ${ALLOWED_USER_ID || "anyone"}`);
 });
 
 discord.login(DISCORD_TOKEN);
